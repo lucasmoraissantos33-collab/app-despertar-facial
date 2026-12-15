@@ -1,1 +1,1 @@
-{"buildCommand":"mkdir -p dist && cp index.html dist/index.html && cat data/part-* | base64 -d | tar -xz -C dist && ls dist/assets | wc -l","outputDirectory":"dist","framework":null}
+{"buildCommand":"mkdir -p dist && cp index.html dist/index.html && cp boas-vindas.html dist/boas-vindas.html && cat data/part-* | base64 -d | tar -xz -C dist && ls dist/assets | wc -l","outputDirectory":"dist","framework":null,"cleanUrls":true}
