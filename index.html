@@ -64,6 +64,7 @@
   .field input:focus{border-color:var(--rose); outline:none; box-shadow:0 0 0 4px rgba(157,78,94,.14)}
   .form-error{display:none; background:#fbe9e7; color:#9c3a3a; border-radius:14px; padding:12px 16px; font-weight:700; font-size:16px; margin-bottom:16px}
   .form-error.show{display:block}
+  #view-login .btn:disabled{opacity:.72; cursor:wait; transform:none}
   .btn{
     display:flex; align-items:center; justify-content:center; gap:10px; width:100%;
     min-height:60px; padding:15px 24px; border-radius:999px; font-size:19px; font-weight:900;
@@ -4686,7 +4687,7 @@
             </div>
             <p class="field-hint" id="login-password-hint">Primeira vez aqui? Crie uma senha agora para entrar nas suas aulas.</p>
           </div>
-          <button class="btn btn-wine" type="submit">
+          <button class="btn btn-wine" type="submit" id="login-submit-btn">
             <span id="login-submit-label">Criar conta</span>
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
           </button>
@@ -5518,11 +5519,18 @@
           });
           if(earliest) lessonDoneDates[String(id)] = earliest;
         });
+        var savedEmail = typeof parsed.email === "string" ? parsed.email.trim().toLowerCase() : "";
+        var verifiedEmail = typeof parsed.purchaseVerifiedEmail === "string"
+          ? parsed.purchaseVerifiedEmail.trim().toLowerCase() : "";
         return {
           name: parsed.name || "",
-          email: parsed.email || "",
+          email: savedEmail,
           photo: typeof parsed.photo === "string" ? parsed.photo : "",
-          loggedIn: !!parsed.loggedIn,
+          /* Sessão antiga (de antes da verificação de compra) não entra
+             direto: só continua logada quem já passou pela verificação
+             com o mesmo e-mail. */
+          purchaseVerifiedEmail: verifiedEmail,
+          loggedIn: !!parsed.loggedIn && !!verifiedEmail && verifiedEmail === savedEmail,
           memberSince: parsed.memberSince || "",
           done: doneIds,
           lessonDoneDates: lessonDoneDates,
@@ -5533,7 +5541,7 @@
         };
       }
     }catch(e){}
-    return { name:"", email:"", photo:"", loggedIn:false, memberSince:"", done:[], lessonDoneDates:{}, lastNewLessonDate:"", routine:{}, prefs:defaultPrefs() };
+    return { name:"", email:"", photo:"", purchaseVerifiedEmail:"", loggedIn:false, memberSince:"", done:[], lessonDoneDates:{}, lastNewLessonDate:"", routine:{}, prefs:defaultPrefs() };
   }
   function saveState(){
     try{ localStorage.setItem(STORE_KEY, JSON.stringify(state)); }catch(e){}
@@ -7132,10 +7140,29 @@ function renderAll(){
     (on ? $("login-email") : $("login-name")).focus();
   }
   $("login-toggle-btn").addEventListener("click", function(){ setLoginMode(!loginMode); });
+
+  /* Verificação de compra (Supabase): só entra quem comprou, com o
+     mesmo e-mail da compra. Qualquer falha na verificação bloqueia a
+     entrada (nunca libera sem verificar). */
+  var VERIFICAR_COMPRADOR_URL = "https://qmlsqtdhrqmqcpwsphuz.supabase.co/functions/v1/verificar-comprador";
+  var verifyingPurchase = false;
+  function setVerifyingPurchase(on){
+    verifyingPurchase = on;
+    var btn = $("login-submit-btn");
+    if(btn){
+      btn.disabled = on;
+      btn.setAttribute("aria-busy", on ? "true" : "false");
+    }
+    $("login-toggle-btn").disabled = on;
+    $("login-submit-label").textContent = on
+      ? "Verificando sua compra…"
+      : (loginMode ? "Fazer login" : "Criar conta");
+  }
   $("login-form").addEventListener("submit", function(ev){
     ev.preventDefault();
+    if(verifyingPurchase) return;
     var name = $("login-name").value.trim();
-    var email = $("login-email").value.trim();
+    var email = $("login-email").value.trim().toLowerCase();
     var password = $("login-password").value;
     var error = $("login-error");
     function fail(msg){
@@ -7144,23 +7171,61 @@ function renderAll(){
     }
     error.classList.remove("show");
     if(loginMode){
-      if(!email || email.indexOf("@") === -1){ fail("Digite o e-mail da sua compra para fazer login."); $("login-email").focus(); return; }
+      if(!email){ fail("Digite o e-mail da sua compra para fazer login."); $("login-email").focus(); return; }
+      if(!/^[^\s@]+@[^\s@]+$/.test(email)){ fail("Confira seu e-mail: parece que falta o @."); $("login-email").focus(); return; }
       if(!password){ fail("Digite sua senha para fazer login."); $("login-password").focus(); return; }
-      if(name) state.name = name;
-      state.email = email;
-      state.loggedIn = true;
-      saveState();
-      enterApp();
+    }else{
+      if(!name){ fail("Escreva seu nome para a gente te receber direitinho."); $("login-name").focus(); return; }
+      if(!email){ fail("Digite o e-mail da sua compra para criar sua conta."); $("login-email").focus(); return; }
+      if(!/^[^\s@]+@[^\s@]+$/.test(email)){ fail("Confira seu e-mail: parece que falta o @."); $("login-email").focus(); return; }
+      if(!password || password.length < 4){ fail("Crie uma senha com pelo menos 4 letras ou números para entrar."); $("login-password").focus(); return; }
+    }
+    $("login-email").value = email;
+    setVerifyingPurchase(true);
+    var controller = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timeoutId = controller ? setTimeout(function(){ controller.abort(); }, 15000) : null;
+    function done(){
+      if(timeoutId) clearTimeout(timeoutId);
+      setVerifyingPurchase(false);
+    }
+    var request;
+    try{
+      request = fetch(VERIFICAR_COMPRADOR_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email }),
+        signal: controller ? controller.signal : undefined
+      });
+    }catch(e){
+      done();
+      fail("Não conseguimos verificar sua compra agora. Confira sua internet e tente de novo.");
       return;
     }
-    if(!name){ fail("Escreva seu nome para a gente te receber direitinho."); $("login-name").focus(); return; }
-    if(email && email.indexOf("@") === -1){ fail("Confira seu e-mail: parece que falta o @."); $("login-email").focus(); return; }
-    if(!password || password.length < 4){ fail("Crie uma senha com pelo menos 4 letras ou números para entrar."); $("login-password").focus(); return; }
-    state.name = name;
-    state.email = email;
-    state.loggedIn = true;
-    saveState();
-    enterApp();
+    request.then(function(res){
+      if(!res || !res.ok) throw new Error("verificacao-falhou");
+      return res.json();
+    }).then(function(data){
+      if(data && data.autorizado === true){
+        if(name) state.name = name;
+        state.email = email;
+        state.purchaseVerifiedEmail = email;
+        state.loggedIn = true;
+        saveState();
+        done();
+        enterApp();
+        return;
+      }
+      done();
+      if(data && data.autorizado === false){
+        fail("Este e-mail não foi encontrado na compra. Use o mesmo e-mail que você usou ao comprar.");
+        $("login-email").focus();
+        return;
+      }
+      fail("Não conseguimos verificar sua compra agora. Confira sua internet e tente de novo.");
+    }).catch(function(){
+      done();
+      fail("Não conseguimos verificar sua compra agora. Confira sua internet e tente de novo.");
+    });
   });
 
   document.querySelectorAll(".bottom-nav button").forEach(function(b){
@@ -7497,6 +7562,7 @@ function renderAll(){
 
   $("logout-btn").addEventListener("click", function(){
     state.loggedIn = false;
+    state.purchaseVerifiedEmail = "";
     saveState();
     exitToLogin();
   });
